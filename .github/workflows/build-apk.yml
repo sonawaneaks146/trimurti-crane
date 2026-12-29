@@ -1,0 +1,106 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Get files
+        uses: actions/checkout@v4
+
+      - name: Unzip the kit (when it was uploaded as one ZIP file)
+        run: |
+          if [ -f Trimurti-Crane-APK-Kit.zip ]; then
+            unzip -o Trimurti-Crane-APK-Kit.zip
+          elif [ ! -f package.json ]; then
+            z=$(ls -1 *.zip 2>/dev/null | head -n 1)
+            if [ -n "$z" ]; then
+              unzip -o "$z"
+            else
+              echo "Kit files not found. Upload Trimurti-Crane-APK-Kit.zip to the main page of this repository."
+              exit 1
+            fi
+          fi
+          ls -la
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK (GitHub machines already have it; this only checks it and accepts the licences)
+        run: |
+          set +e
+          set +o pipefail
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          java -version
+          ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKM" ]; then
+            yes | timeout 180 "$SDKM" --licenses > "$RUNNER_TEMP/licences.log" 2>&1
+            tail -n 3 "$RUNNER_TEMP/licences.log"
+            timeout 600 "$SDKM" "platforms;android-34" "build-tools;34.0.0" > "$RUNNER_TEMP/sdk-install.log" 2>&1
+            tail -n 5 "$RUNNER_TEMP/sdk-install.log"
+          else
+            echo "sdkmanager not found - Gradle will download what it needs."
+          fi
+          exit 0
+
+      - name: Install packages
+        run: npm install --no-audit --no-fund
+
+      - name: Firebase details (optional)
+        run: |
+          # The owner's Firebase details: www/config.js inside the ZIP, or a file named cloud-config.js on the repository's main page (this one wins).
+          if [ -f cloud-config.js ]; then
+            cp cloud-config.js www/config.js
+            echo "Using cloud-config.js from the repository."
+          fi
+          if grep -Eq "apiKey[[:space:]]*:[[:space:]]*['\"][^'\"]" www/config.js; then
+            echo "=== FIREBASE DETAILS FOUND: the app will use them ==="
+          else
+            echo "=== NO FIREBASE DETAILS: the app keeps its data on each phone only ==="
+          fi
+
+      - name: Create the Android project
+        run: npx cap add android
+
+      - name: App icon, colours and start screen
+        run: |
+          find android/app/src/main/res -name 'ic_launcher*.webp' -delete
+          cp -r android-res/. android/app/src/main/res/
+          if [ -f assets-src/splash.png ]; then
+            find android/app/src/main/res -name 'splash.png' -exec cp assets-src/splash.png {} \;
+          fi
+
+      - name: Same signing key every time (a new version then installs over the old one and keeps the data)
+        run: |
+          mkdir -p ~/.android
+          if [ -f debug.keystore ]; then cp debug.keystore ~/.android/debug.keystore; fi
+
+      - name: Copy web files and plugins
+        run: npx cap sync android
+
+      - name: Build APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Save APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Trimurti-Crane-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
